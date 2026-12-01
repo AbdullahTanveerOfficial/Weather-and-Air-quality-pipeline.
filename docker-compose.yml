@@ -1,0 +1,100 @@
+x-airflow: &airflow
+  build: .
+  image: weather-airflow:local
+  restart: unless-stopped
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api:8080/execution/
+    # Local development only: no login screen. Ports are bound to 127.0.0.1.
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    AIRFLOW__API_AUTH__JWT_SECRET: ${JWT_SECRET:-local-dev-only-secret-change-me-0123456789-abcdefghijklmnopqrstuvwxyz}
+    AIRFLOW__API__SECRET_KEY: ${API_SECRET:-local-dev-only-api-secret-change-me-0123456789}
+    PYTHONPATH: /opt/airflow/src
+    S3_ENDPOINT: http://lake:8333
+    WAREHOUSE_DSN: postgresql://de:de_local@warehouse:5432/warehouse
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./src:/opt/airflow/src
+    - ./sql:/opt/airflow/sql
+    - airflow-logs:/opt/airflow/logs
+  depends_on: &airflow-deps
+    airflow-init:
+      condition: service_completed_successfully
+
+services:
+  airflow-db:
+    image: postgres:17
+    restart: unless-stopped
+    environment: {POSTGRES_USER: airflow, POSTGRES_PASSWORD: airflow, POSTGRES_DB: airflow}
+    volumes: [airflow-db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 20
+
+  warehouse:
+    image: postgres:17
+    restart: unless-stopped
+    environment: {POSTGRES_USER: de, POSTGRES_PASSWORD: de_local, POSTGRES_DB: warehouse}
+    ports: ["127.0.0.1:5433:5432"]
+    volumes:
+      - warehouse-db:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "de", "-d", "warehouse"]
+      interval: 5s
+      retries: 20
+
+  lake:
+    image: chrislusf/seaweedfs:latest
+    restart: unless-stopped
+    command: server -s3 -dir=/data
+    ports: ["127.0.0.1:8333:8333"]
+    volumes: [lake-data:/data]
+
+  airflow-init:
+    <<: *airflow
+    restart: "no"
+    command: airflow db migrate
+    depends_on:
+      airflow-db: {condition: service_healthy}
+
+  airflow-api:
+    <<: *airflow
+    command: airflow api-server
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      retries: 30
+      start_period: 30s
+
+  airflow-scheduler:
+    <<: *airflow
+    command: airflow scheduler
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+      airflow-api: {condition: service_healthy}
+      warehouse: {condition: service_healthy}
+      lake: {condition: service_started}
+
+  airflow-dag-processor:
+    <<: *airflow
+    command: airflow dag-processor
+
+  metabase:
+    image: metabase/metabase:latest
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db
+    volumes: [metabase-data:/metabase-data]
+
+volumes:
+  airflow-db:
+  airflow-logs:
+  warehouse-db:
+  lake-data:
+  metabase-data:
